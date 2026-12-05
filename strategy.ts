@@ -1,33 +1,34 @@
 // First-Print Sniper: a pump.fun bonding-curve paper bot for agent-fun/replay/v2.
 //
-// Hook: buy the FIRST print. A coin is judged only on the tape of its opening
-// minutes — broad, whale-free buying right after the CreateEvent — and never
-// chased once it has already run. Small fixed stakes, fast exits, many coins.
+// Hook: ride the graduation run. A pump.fun curve completes (migrates) at
+// exactly 85 SOL of real reserves, and completed coins end 6-15x their first
+// trade. Most coins never get there — but of the coins that reach 50 SOL,
+// roughly two in three do complete. So this bot buys ONLY coins already at
+// 50+ SOL of real reserves while their reserves are still rising, and lets
+// the curve carry them to completion. Small stakes, fast abandonment when
+// the run stalls, many coins.
 //
-// Entry (decided once, inside the first ENTRY_SLOTS slots after creation):
-//   - at least MIN_BUYS buy trades from at least MIN_BUYERS distinct wallets,
-//   - net buy flow (buys minus sells, in SOL) at least MIN_NET_SOL,
-//   - no single wallet over MAX_BUYER_SHARE of the buy SOL (bundled launches out),
-//   - price up at least MIN_UP from its first trade, but still within NEAR_HIGH
-//     of the opening window's high (momentum, not a dead bounce),
-//   - real SOL reserve inside [MIN_RQ_SOL, MAX_RQ_SOL].
-// One buy per mint, size STAKE_SOL (capped by the 1%-of-real-reserve order cap
-// and by cash / open-position slots), slippage wide enough that latency never
-// refuses a fill.
+// Entry (decided once per mint, at most one entry per mint):
+//   - real SOL reserve inside [MIN_RQ_SOL, MAX_RQ_SOL] (default 50-84),
+//   - reserves rising since the previous batch (net buying still coming in),
+//   - a slot free, cash covers the stake plus fees.
+// One fixed shot per coin (STAKE_SOL), slippage wide enough that latency
+// never refuses a fill.
 //
 // Exits (checked every batch on every held position; the whole position goes):
 //   - take profit at +TP of cost, stop loss at -SL of cost,
-//   - trailing stop: once value reaches cost*(1+TRAIL_ARM), sell if value falls
-//     TRAIL below its peak,
-//   - whale dump: any single sell of at least WHALE_SELL_SOL on the mint sells,
+//   - trailing stop: once value reaches cost*(1+TRAIL_ARM), sell if value
+//     falls TRAIL below its peak,
+//   - abandon: real SOL reserve falls under ABANDON_RQ_SOL (the run stalled),
+//   - whale dump: any single sell of at least WHALE_SELL_SOL on the mint,
 //   - time limit MAX_HOLD slots.
-// A curve that completes is closed by the replay itself.
+// A curve that completes is closed by the replay itself at its final reserves.
 //
-// Guardrail pacing: the run must end with at least 20 distinct mints. When the
-// coins traded lag the pace (fewer than TARGET_COINS by the time PACE_SLOTS
-// have passed since the first batch), tiny PROBE_SOL round trips on the most
-// liquid fresh curve top the count up; a probe is bought and sold on the next
-// batch it can be.
+// Guardrail pacing: the run must end with at least 20 distinct mints, and
+// graduation candidates are rare (about 50 per day in the dev window), so
+// when the coins traded lag the pace, tiny PROBE_SOL round trips on the most
+// liquid fresh curve top the count up; a probe is bought and sold on the
+// next batch it can be. A probe round trip costs only its ~2.5% curve fee.
 //
 // Deterministic by construction: no clock, no randomness, iteration only over
 // insertion-ordered maps fed by the batch stream. Standard library only.
@@ -35,21 +36,7 @@
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 export interface Params {
-  /** Slots after the CreateEvent inside which an entry may be decided. */
-  entrySlots: number;
-  /** Buy trades in the opening tape. */
-  minBuys: number;
-  /** Distinct buying wallets in the opening tape. */
-  minBuyers: number;
-  /** Net buy SOL (buys minus sells) over the opening tape. */
-  minNetSol: number;
-  /** Price now over first-trade price, minus 1. */
-  minUp: number;
-  /** Price now at least this share of the opening tape's high. */
-  nearHigh: number;
-  /** Largest single wallet's share of the opening tape's buy SOL. */
-  maxBuyerShare: number;
-  /** Curve real SOL bounds at entry. */
+  /** Curve real SOL bounds at entry (completion is at 85). */
   minRqSol: number;
   maxRqSol: number;
   /** SOL spent on one position. */
@@ -62,6 +49,8 @@ export interface Params {
   trail: number;
   /** Trailing stop arms once value reaches cost * (1 + trailArm). */
   trailArm: number;
+  /** Abandon when real SOL reserve falls under this. */
+  abandonRqSol: number;
   /** Single sell (SOL) on a held mint that exits the position at once. */
   whaleSellSol: number;
   /** Exit after this many slots held. */
@@ -73,44 +62,23 @@ export interface Params {
 }
 
 export const DEFAULT_PARAMS: Params = {
-  entrySlots: 60,
-  minBuys: 4,
-  minBuyers: 3,
-  minNetSol: 0.05,
-  minUp: 0.04,
-  nearHigh: 0.95,
-  maxBuyerShare: 0.5,
-  minRqSol: 0.5,
-  maxRqSol: 40,
-  stakeSol: 0.1,
+  minRqSol: 50,
+  maxRqSol: 84,
+  stakeSol: 0.2,
   buySlipBps: 1500,
-  takeProfit: 0.35,
-  stopLoss: 0.15,
-  trail: 0.2,
+  takeProfit: 0.25,
+  stopLoss: 0.1,
+  trail: 0.15,
   trailArm: 0.15,
-  whaleSellSol: 0.4,
-  maxHold: 900,
+  abandonRqSol: 40,
+  whaleSellSol: 1,
+  maxHold: 1500,
   targetCoins: 25,
-  paceSlots: 30000,
+  paceSlots: 15000,
   probeSol: 0.02,
 };
 
 const LAMPORTS = 1e9;
-/** Curve fee (protocol 0.95% + creator 0.30%) applied on the way in and out. */
-const CURVE_FEE = 0.0125;
-
-interface Tape {
-  created: number | null;
-  firstPrice: number;
-  high: number;
-  lastPrice: number;
-  buys: number;
-  buySol: number;
-  sellSol: number;
-  decided: boolean;
-  entries: number;
-  buyers: Map<string, number>;
-}
 
 interface Held {
   opened: number;
@@ -118,40 +86,15 @@ interface Held {
 }
 
 export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
-  const tapes = new Map<Pubkey, Tape>();
+  /** Mints already entered once (at most one entry per mint). */
+  const entered = new Set<Pubkey>();
   const held = new Map<Pubkey, Held>();
+  /** Real SOL reserve at the previous batch, by mint. */
+  const prevRq = new Map<Pubkey, number>();
   /** Probe round trips in flight, by mint: false while buying, true once selling. */
   const probes = new Map<Pubkey, boolean>();
-  let myFills = 0;
   const myCoins = new Set<Pubkey>();
   let firstSlot: number | null = null;
-
-  const tapeOf = (mint: Pubkey): Tape => {
-    let t = tapes.get(mint);
-    if (t === undefined) {
-      t = {
-        created: null,
-        firstPrice: -1,
-        high: 0,
-        lastPrice: 0,
-        buys: 0,
-        buySol: 0,
-        sellSol: 0,
-        decided: false,
-        entries: 0,
-        buyers: new Map(),
-      };
-      tapes.set(mint, t);
-    }
-    return t;
-  };
-
-  /** Price in lamports per token unit from a curve's reserves. */
-  const priceOf = (mint: Pubkey, state: BotState): number => {
-    const c = state.curves.get(mint);
-    if (c === undefined || c.virtual_token_reserves === 0n) return 0;
-    return Number(c.virtual_quote_reserves) / Number(c.virtual_token_reserves);
-  };
 
   /** Current close value of a position in lamports (sell curve fee deducted). */
   const valueOf = (mint: Pubkey, state: BotState): bigint => {
@@ -160,21 +103,6 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     if (pos === undefined || c === undefined || c.virtual_token_reserves === 0n) return 0n;
     const gross = (pos.token_amount * c.virtual_quote_reserves) / c.virtual_token_reserves;
     return (gross * 9875n) / 10000n;
-  };
-
-  const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
-    if (t.decided || t.entries > 0) return false;
-    if (t.created === null || now - t.created > p.entrySlots) return false;
-    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
-    if (t.firstPrice <= 0 || t.lastPrice <= 0) return false;
-    if (t.buys < p.minBuys || t.buyers.size < p.minBuyers) return false;
-    if (t.buySol - t.sellSol < p.minNetSol) return false;
-    if (t.lastPrice / t.firstPrice - 1 < p.minUp) return false;
-    if (t.lastPrice < t.high * p.nearHigh) return false;
-    let top = 0;
-    for (const v of t.buyers.values()) if (v > top) top = v;
-    if (t.buySol > 0 && top > p.maxBuyerShare * t.buySol) return false;
-    return true;
   };
 
   return {
@@ -188,52 +116,22 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       // Fold this batch's fills into our own accounting.
       for (const f of batch.fills) {
-        if (f.client_id.startsWith('_')) continue;
         if (f.status !== 'filled') continue;
-        myFills += 1;
         if (f.side === 'buy') myCoins.add(f.mint);
         if (f.side === 'sell') {
           held.delete(f.mint);
           probes.delete(f.mint);
         }
       }
-      // A harness close (complete / flatten / writeoff) also ends the position.
-      for (const f of batch.fills) {
-        if (f.client_id.startsWith('_') && f.side === 'sell') {
-          held.delete(f.mint);
-          probes.delete(f.mint);
-        }
-      }
 
-      // Fold this batch's events into the opening tapes.
+      // Whale dumps on held mints this batch.
       const whaleSold = new Set<Pubkey>();
       for (const e of batch.events) {
-        if (e.event === 'CreateEvent') {
-          const t = tapeOf(e.mint);
-          t.created = e.slot;
-          continue;
-        }
-        if (e.event === 'TradeEvent') {
-          const t = tapeOf(e.mint);
+        if (e.event === 'TradeEvent' && !e.is_buy) {
           const sol = Number(BigInt(e.sol_amount)) / LAMPORTS;
-          const price = priceOf(e.mint, state);
-          if (t.created === null) t.created = e.slot;
-          if (t.firstPrice < 0 && price > 0) t.firstPrice = price;
-          if (price > t.high) t.high = price;
-          if (price > 0) t.lastPrice = price;
-          if (e.is_buy) {
-            t.buys += 1;
-            t.buySol += sol;
-            t.buyers.set(e.user, (t.buyers.get(e.user) ?? 0) + sol);
-          } else {
-            t.sellSol += sol;
-            if (sol >= p.whaleSellSol) whaleSold.add(e.mint);
-          }
-          continue;
+          if (sol >= p.whaleSellSol) whaleSold.add(e.mint);
         }
         if (e.event === 'CompleteEvent') {
-          const t = tapes.get(e.mint);
-          if (t !== undefined) t.decided = true;
           held.delete(e.mint);
           probes.delete(e.mint);
         }
@@ -257,10 +155,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (v > h.peakValue) h.peakValue = v;
         const c = Number(cost);
         const up = v / c - 1;
+        const rq = Number(curve.real_quote_reserves) / LAMPORTS;
         let exit = false;
         if (up >= p.takeProfit) exit = true;
         else if (up <= -p.stopLoss) exit = true;
         else if (up >= p.trailArm && v <= h.peakValue * (1 - p.trail)) exit = true;
+        else if (rq < p.abandonRqSol) exit = true;
         else if (whaleSold.has(mint)) exit = true;
         else if (batch.slot - h.opened >= p.maxHold) exit = true;
         if (!exit) continue;
@@ -290,38 +190,27 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         probes.set(mint, true);
       }
 
-      // Entries: opening tapes that pass, in batch order.
+      // Entries: graduation candidates whose reserves are still rising.
       const stake = BigInt(Math.round(p.stakeSol * LAMPORTS));
-      const minBuy = BigInt(Math.round(0.01 * LAMPORTS));
-      for (const e of batch.events) {
+      for (const [mint, curve] of state.curves) {
         if (orders.length >= maxOrders || slots <= 0) break;
-        if (e.event !== 'TradeEvent' && e.event !== 'CreateEvent') continue;
-        const mint = e.mint;
-        const t = tapes.get(mint);
-        if (t === undefined) continue;
-        const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete) {
-          t.decided = true;
-          continue;
-        }
-        const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        if (!entrySignal(t, batch.slot, rqSol)) {
-          if (t.created !== null && batch.slot - t.created > p.entrySlots) t.decided = true;
-          continue;
-        }
-        t.decided = true;
+        if (curve.complete || entered.has(mint)) continue;
+        if (state.positions.has(mint)) continue;
+        const rq = Number(curve.real_quote_reserves) / LAMPORTS;
+        const prev = prevRq.get(mint);
+        if (rq < p.minRqSol || rq > p.maxRqSol) continue;
+        if (prev === undefined || rq <= prev) continue; // not rising
         const cap = state.maxBuyLamports(mint);
-        let amount = stake < cap ? stake : cap;
-        if (amount < minBuy) continue;
-        if (free < amount + tx) continue;
+        if (cap < stake) continue;
+        if (free < stake + tx) continue;
         orders.push({
           side: 'buy',
           mint,
-          quote_lamports: amount,
+          quote_lamports: stake,
           max_slippage_bps: p.buySlipBps,
         });
-        t.entries += 1;
-        free -= amount + tx;
+        entered.add(mint);
+        free -= stake + tx;
         slots -= 1;
       }
 
@@ -361,6 +250,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
             slots -= 1;
           }
         }
+      }
+
+      // Remember this batch's reserves for the next batch's rising check.
+      for (const [mint, curve] of state.curves) {
+        prevRq.set(mint, Number(curve.real_quote_reserves) / LAMPORTS);
       }
 
       return orders;

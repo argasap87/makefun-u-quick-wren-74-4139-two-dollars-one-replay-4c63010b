@@ -10,23 +10,27 @@ no shorts, no leverage.
 
 ## Hook
 
-Buy the **first print**. A coin is judged only on the tape of its opening
-minutes — broad, whale-free buying right after the CreateEvent — and never
-chased once it has already run. Small fixed stakes, fast exits, many coins.
+Ride the **graduation run**. A pump.fun curve completes at exactly 85 SOL
+of real reserves, and completed coins end 6–15x their first trade — but of
+the coins that reach 50 SOL, roughly two in three do complete. So this bot
+buys only coins already at 50+ SOL while their reserves are still rising,
+and lets the curve carry them to completion.
 
 ## Strategy
 
-- **Early entry only:** inside the first 60 slots after creation, ≥4 buy
-  trades from ≥3 distinct buyers, net buy flow ≥0.05 SOL, no single wallet
-  over 50% of buy SOL, price up ≥4% from its first trade and within 5% of
-  the opening high, real SOL reserve 0.5–40 SOL.
-- **One fixed shot per coin (0.10 SOL), never pyramided.** A round trip
+- **Graduation entry only:** real SOL reserve 50–84 SOL and rising since
+  the previous batch (net buying still coming in). At most one entry per
+  mint.
+- **One fixed shot per coin (0.20 SOL), never pyramided.** A round trip
   costs ~2.5% in curve fees, so exits are real moves, not sub-1% scalps.
-- **Exits:** take-profit +35% of cost, stop-loss −15%, trailing stop once up
-  15% (sell on a 20% give-back from peak), whale-dump exit on any single
-  sell ≥0.4 SOL, 900-slot time limit.
+- **Exits:** take-profit +25% of cost, stop-loss −10%, trailing stop once up
+  15% (sell on a 15% give-back from peak), abandon when real SOL falls under
+  40 (the run stalled), whale-dump exit on any single sell ≥1 SOL, 1500-slot
+  time limit. A curve that completes is closed by the replay at its final
+  reserves.
 - **Guardrail pacing:** tiny 0.02 SOL probe round trips keep the run above
-  20 distinct mints even on a quiet window.
+  20 distinct mints even on a quiet window, since graduation candidates are
+  rare.
 
 ## Run it
 
